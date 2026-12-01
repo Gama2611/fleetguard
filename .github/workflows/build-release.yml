@@ -30,31 +30,55 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" || echo "sdkmanager no pudo instalar; AGP intentará descargarlo"
 
-      - name: Verificar secretos de firma
+      - name: Preparar y validar la firma
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+
           for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
-            if [ -z "${!v}" ]; then
+            if [ -z "${!v:-}" ]; then
               echo "::error::Falta el secreto $v (Settings > Secrets and variables > Actions)"
               exit 1
             fi
           done
 
-      - name: Decodificar keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          # Deja solo ASCII imprimible sin espacios: elimina saltos de línea, CR,
+          # espacios y caracteres invisibles/no ASCII que se cuelan al copiar y pegar.
+          clean() { printf '%s' "$1" | LC_ALL=C tr -cd '\041-\176'; }
+
+          KS_PASS="$(clean "$KEYSTORE_PASSWORD")"
+          KY_ALIAS="$(clean "$KEY_ALIAS")"
+          KY_PASS="$(clean "$KEY_PASSWORD")"
+
+          echo "::add-mask::$KS_PASS"
+          echo "::add-mask::$KY_PASS"
+
+          [ "$KS_PASS" != "$KEYSTORE_PASSWORD" ] && echo "::warning::KEYSTORE_PASSWORD tenía espacios o caracteres no ASCII; se limpiaron. Vuelve a pegar el secreto sin ellos." || true
+          [ "$KY_PASS" != "$KEY_PASSWORD" ] && echo "::warning::KEY_PASSWORD tenía espacios o caracteres no ASCII; se limpiaron. Vuelve a pegar el secreto sin ellos." || true
+          [ "$KY_ALIAS" != "$KEY_ALIAS" ] && echo "::warning::KEY_ALIAS tenía espacios o caracteres no ASCII; se limpiaron." || true
+
+          # Base64 limpio (sin saltos de línea ni caracteres ajenos al alfabeto)
+          printf '%s' "$KEYSTORE_BASE64" | LC_ALL=C tr -cd 'A-Za-z0-9+/=' | base64 -d > "$RUNNER_TEMP/release.jks"
+
+          if ! keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$KS_PASS" -alias "$KY_ALIAS" > /dev/null 2>&1; then
+            echo "::error::No se pudo abrir el keystore con KEYSTORE_PASSWORD/KEY_ALIAS. Revisa que los 4 secretos coincidan EXACTAMENTE con GITHUB-SECRETS.txt."
+            exit 1
+          fi
+          echo "Keystore válido: se pudo abrir con el alias indicado."
+
+          {
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$KY_ALIAS"
+            echo "KEY_PASSWORD=$KY_PASS"
+          } >> "$GITHUB_ENV"
 
       - name: Compilar release (APK + AAB)
         env:
-          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           VERSION_CODE: ${{ github.run_number }}
         run: gradle :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
 
